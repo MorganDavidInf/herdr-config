@@ -148,7 +148,7 @@ export default class PrettyDiff extends View {
     this.watchRepositoryForEdits(cx);
     if (!this.pinnedRoot) this.watchForDiffRequests(cx);
     cx.timer.every(1000, (cx) => {
-      if (this.copiedRootAt && Date.now() - this.copiedRootAt > COPIED_NOTICE_MS) { this.copiedRootAt = null; cx.notify(); }
+      if (this.copiedPathAt && Date.now() - this.copiedPathAt > COPIED_NOTICE_MS) { this.copiedPathAt = null; cx.notify(); }
       if (!this.pinnedRoot) this.followFocusedRepository(cx);
       if (this.dirty && this.showsWorkingTree() && !this.loading && window()?.visible !== false) { this.dirty = false; this.reload(cx); }
     });
@@ -324,8 +324,12 @@ export default class PrettyDiff extends View {
     cx.notify();
   }
 
+  getAbsolutePathOfChangedFile(path) {
+    return this.view.kind === ViewKinds.FILES ? this.view.new : `${this.root}/${path}`;
+  }
+
   openInZed(path, line, cx) {
-    const target = this.view.kind === ViewKinds.FILES ? this.view.new : `${this.root}/${path}`;
+    const target = this.getAbsolutePathOfChangedFile(path);
     cx.spawn(async (cx) => {
       const result = await exec("zed", ["-e", line ? `${target}:${line}` : target]).catch((e) => ({ code: -1, stderr: String(e) }));
       this.note = result.code === 0 ? null : `Couldn't open Zed: ${(result.stderr || "").trim()}`;
@@ -333,7 +337,6 @@ export default class PrettyDiff extends View {
     });
   }
 
-  firstChangedLine() { return this.rows.find((row) => row.kind === "+" || row.kind === "-")?.at ?? 1; }
 
   gutter(size) { return Math.ceil(this.gutterChars * charWidth(size)) + 12; }
 
@@ -356,8 +359,7 @@ export default class PrettyDiff extends View {
       .child(h_flex().h_full().flex_none().items_center().gap(10).pl(CHANGE_EDGE_WIDTH + 12).pr(HUNK_HINT_RIGHT_PADDING)
         .when(Boolean(visibleWidth), (e) => e.w(visibleWidth)).when(!visibleWidth, (e) => e.w_full())
         .child(div().flex_none().text_color(t.accent).child(`@@ ${range} @@`))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(context))
-        .when(openable, (e) => e.child(div().flex_none().text_size(11).font_medium().text_color(t.accent).child(`Open line ${row.at} ↗`))));
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(context)));
   }
 
   diffRow(row, index, t, size, colors, openable) {
@@ -481,16 +483,19 @@ export default class PrettyDiff extends View {
       .child(Scrollbar.vertical("pretty-diff-list").absolute().inset_0());
   }
 
-  // The repository's full path, floating bottom right over the diff: click to copy (handy for reaching a worktree).
-  repositoryPathPill(t) {
-    const copied = Boolean(this.copiedRootAt);
-    return div().id("repository-path").absolute().bottom(8).right(14).max_w(360).px(8).py(2).rounded(6)
+  // The open file's full path (the repository's when no file is open), floating bottom right over the
+  // diff: click to copy. Overflow cuts the start, so the file name stays visible.
+  fullPathPill(t) {
+    const copied = Boolean(this.copiedPathAt);
+    const fullPath = this.open ? this.getAbsolutePathOfChangedFile(this.open) : this.root;
+    const maxWidth = Math.max(200, (this.diffViewportWidth ?? 388) - 28);
+    return div().id("full-path").absolute().bottom(8).right(14).max_w(maxWidth).px(8).py(2).rounded(6)
       .bg(t.surface).border_1().border_color(t.border).font_family(settings().ui_font_family ?? null)
-      .truncate().text_size(10.5).cursor_pointer()
+      .overflow_hidden().whitespace_nowrap().text_ellipsis_start().text_size(10.5).cursor_pointer()
       .text_color(copied ? t.ansi2 : t.dim).hover((s) => s.text_color(t.accent).border_color(t.accent))
-      .tooltip("Copy the repository path")
-      .on_click((_e, cx) => { cx.write_to_clipboard(this.root); this.copiedRootAt = Date.now(); cx.notify(); })
-      .child(copied ? "Copied ✓" : this.root);
+      .tooltip(this.open ? "Copy the file's full path" : "Copy the repository path")
+      .on_click((_e, cx) => { cx.write_to_clipboard(fullPath); this.copiedPathAt = Date.now(); cx.notify(); })
+      .child(copied ? "Copied ✓" : fullPath);
   }
 
   // A strip under the file list; dragging it sets the list's height.
@@ -518,22 +523,6 @@ export default class PrettyDiff extends View {
     cx.notify();
   }
 
-  openInZedButton(t) {
-    return div().id("open-in-zed").flex_none().h(24).px(10).flex().items_center().gap(4).rounded(6).border_1().border_color(t.input)
-      .bg(t.background).text_size(11).font_medium().cursor_pointer()
-      .hover((s) => s.bg(t.accent + "14").border_color(t.accent).text_color(t.accent))
-      .tooltip("Opens the first change. Click any line to open it there.")
-      .on_click((_e, cx) => this.openInZed(this.open, this.firstChangedLine(), cx))
-      .child("Open in Zed ↗");
-  }
-
-  fileBar(t, openable) {
-    const parts = this.open.split("/"), name = parts.pop();
-    return h_flex().flex_none().h(36).px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface).text_size(12)
-      .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().flex_none().font_semibold().child(name)))
-      .when(openable, (e) => e.child(this.openInZedButton(t)));
-  }
-
   render(cx) {
     const t = theme(), size = settings().font_size, colors = getSyntaxColorsForTheme(t);
     const openFile = this.files.find((f) => f.path === this.open);
@@ -545,9 +534,8 @@ export default class PrettyDiff extends View {
       .child(this.fileList(t))
       .when(this.files.length > 0, (el) => el.child(this.fileListResizer(t)))
       .when(this.limited, (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(`Showing the first ${MAX_FILES} changed files`)))
-      .when(Boolean(this.open), (el) => el.child(this.fileBar(t, openable)))
       .child(div().id("pretty-diff-viewport").flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
-        // Hunk headers span the visible width, so their "Open line" hint stays on screen.
+        // Hunk headers span the visible width, so their function context truncates on screen.
         .on_size_change((measured, cx) => {
           const width = Math.floor(measured.width / (settings().zoom || 1));
           if (width !== this.diffViewportWidth) { this.diffViewportWidth = width; cx.notify(); }
@@ -561,7 +549,7 @@ export default class PrettyDiff extends View {
         .child(Scrollbar.vertical("pretty-diff-rows").viewport_from_layout().absolute().inset_0())
         .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child("Select a file to view its changes")))
         .when(Boolean(this.open) && !this.rows.length, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(this.error ? t.ansi1 : t.dim).child(this.error ?? "Loading diff…")))
-        .when(Boolean(this.root), (e) => e.child(this.repositoryPathPill(t))))
+        .when(Boolean(this.root), (e) => e.child(this.fullPathPill(t))))
       .when(Boolean(this.note), (e) => e.child(div().flex_none().px(12).py(6).border_t(1).border_color(t.border).text_size(11).text_color(t.ansi1).child(this.note)))
       .on_window_mouse_move((event, cx) => this.followFileListDrag(event, cx))
       .on_window_mouse_up("left", (_event, cx) => this.endFileListDrag(cx));
