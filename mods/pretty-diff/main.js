@@ -15,6 +15,9 @@ import { ViewKinds, findRepositoryRootForFolder, resolveViewInRepository, listVi
 const REQUEST_FOLDER = ".local/state/git-pretty-diff", REQUEST_FILE = "request.json";
 // A panel started by the request itself (never shown before) picks up a request this recent.
 const REQUEST_FRESH_FOR_MS = 30000;
+const COPIED_NOTICE_MS = 1500;
+const FILE_ROW_HEIGHT = 28, FILE_LIST_PADDING = 12, FILE_LIST_MIN_HEIGHT = 44;
+const FILE_LIST_HEIGHT_STORAGE_KEY = "fileListHeight";
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie),
 // so the folder watch doesn't see our own reads.
@@ -137,11 +140,15 @@ export default class PrettyDiff extends View {
     this.open = null; this.closedByUser = false; this.loading = false; this.error = null; this.note = null;
     this.limited = false; this.dirty = false; this.generation = 0;
     this.menuOpen = false; this.choices = null;
+    // null: the list sizes itself; a number: the height the person dragged it to (kept across reloads).
+    this.fileListHeight = Number(localStorage.getItem(FILE_LIST_HEIGHT_STORAGE_KEY)) || null;
+    this.fileListDrag = null;
     if (checking()) return;
     if (this.root) this.reload(cx);
     this.watchRepositoryForEdits(cx);
     if (!this.pinnedRoot) this.watchForDiffRequests(cx);
     cx.timer.every(1000, (cx) => {
+      if (this.copiedRootAt && Date.now() - this.copiedRootAt > COPIED_NOTICE_MS) { this.copiedRootAt = null; cx.notify(); }
       if (!this.pinnedRoot) this.followFocusedRepository(cx);
       if (this.dirty && this.showsWorkingTree() && !this.loading && window()?.visible !== false) { this.dirty = false; this.reload(cx); }
     });
@@ -456,7 +463,12 @@ export default class PrettyDiff extends View {
 
   fileList(t) {
     const emptyText = this.getEmptyFileListText();
-    return div().flex_1().min_h(44).max_h(this.files.length * 28 + 12).relative().border_b(1).border_color(t.border)
+    const naturalHeight = this.files.length * FILE_ROW_HEIGHT + FILE_LIST_PADDING;
+    const draggedHeight = this.fileListHeight === null ? null : Math.max(FILE_LIST_MIN_HEIGHT, Math.min(this.fileListHeight, naturalHeight));
+    return div().id("pretty-diff-list-area").relative()
+      .when(draggedHeight === null, (e) => e.flex_1().min_h(FILE_LIST_MIN_HEIGHT).max_h(naturalHeight))
+      .when(draggedHeight !== null, (e) => e.flex_none().h(draggedHeight))
+      .on_size_change((measured) => { this.measuredFileListHeight = measured.height / (settings().zoom || 1); })
       .child(v_flex().id("pretty-diff-list").absolute().inset_0().overflow_y_scroll().p(6).children(this.files.map((f) => {
         const parts = f.path.split("/"), name = parts.pop();
         return h_flex().id(`file-${f.path}`).h(28).flex_none().px(8).gap(8).items_center().rounded(7).cursor_pointer()
@@ -467,6 +479,43 @@ export default class PrettyDiff extends View {
           .when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
       })).when(!this.files.length, (e) => e.child(div().p(8).text_color(this.error ? t.ansi1 : t.dim).child(emptyText))))
       .child(Scrollbar.vertical("pretty-diff-list").absolute().inset_0());
+  }
+
+  // The repository's full path, floating bottom right over the diff: click to copy (handy for reaching a worktree).
+  repositoryPathPill(t) {
+    const copied = Boolean(this.copiedRootAt);
+    return div().id("repository-path").absolute().bottom(8).right(14).max_w(360).px(8).py(2).rounded(6)
+      .bg(t.surface).border_1().border_color(t.border).font_family(settings().ui_font_family ?? null)
+      .truncate().text_size(10.5).cursor_pointer()
+      .text_color(copied ? t.ansi2 : t.dim).hover((s) => s.text_color(t.accent).border_color(t.accent))
+      .tooltip("Copy the repository path")
+      .on_click((_e, cx) => { cx.write_to_clipboard(this.root); this.copiedRootAt = Date.now(); cx.notify(); })
+      .child(copied ? "Copied ✓" : this.root);
+  }
+
+  // A strip under the file list; dragging it sets the list's height.
+  fileListResizer(t) {
+    return div().id("file-list-resizer").flex_none().h(6).w_full().cursor_row_resize()
+      .when(Boolean(this.fileListDrag), (e) => e.bg(t.accent + "33")).hover((s) => s.bg(t.accent + "22"))
+      .on_mouse_down("left", (event, cx) => {
+        this.fileListDrag = { startY: event.position.y, startHeight: this.fileListHeight ?? this.measuredFileListHeight ?? FILE_LIST_MIN_HEIGHT };
+        cx.notify();
+      });
+  }
+
+  followFileListDrag(event, cx) {
+    if (!this.fileListDrag) return;
+    if (event.pressed_button !== "left") { this.endFileListDrag(cx); return; }
+    const moved = (event.position.y - this.fileListDrag.startY) / (settings().zoom || 1);
+    this.fileListHeight = Math.max(FILE_LIST_MIN_HEIGHT, Math.round(this.fileListDrag.startHeight + moved));
+    cx.notify();
+  }
+
+  endFileListDrag(cx) {
+    if (!this.fileListDrag) return;
+    this.fileListDrag = null;
+    if (this.fileListHeight !== null) localStorage.setItem(FILE_LIST_HEIGHT_STORAGE_KEY, String(this.fileListHeight));
+    cx.notify();
   }
 
   openInZedButton(t) {
@@ -494,6 +543,7 @@ export default class PrettyDiff extends View {
       .rounded(10).bg(t.background).border_1().border_color(t.border)
       .child(this.header(t))
       .child(this.fileList(t))
+      .when(this.files.length > 0, (el) => el.child(this.fileListResizer(t)))
       .when(this.limited, (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(`Showing the first ${MAX_FILES} changed files`)))
       .when(Boolean(this.open), (el) => el.child(this.fileBar(t, openable)))
       .child(div().id("pretty-diff-viewport").flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
@@ -510,7 +560,10 @@ export default class PrettyDiff extends View {
             .size_full())))
         .child(Scrollbar.vertical("pretty-diff-rows").viewport_from_layout().absolute().inset_0())
         .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child("Select a file to view its changes")))
-        .when(Boolean(this.open) && !this.rows.length, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(this.error ? t.ansi1 : t.dim).child(this.error ?? "Loading diff…"))))
-      .when(Boolean(this.note), (e) => e.child(div().flex_none().px(12).py(6).border_t(1).border_color(t.border).text_size(11).text_color(t.ansi1).child(this.note)));
+        .when(Boolean(this.open) && !this.rows.length, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(this.error ? t.ansi1 : t.dim).child(this.error ?? "Loading diff…")))
+        .when(Boolean(this.root), (e) => e.child(this.repositoryPathPill(t))))
+      .when(Boolean(this.note), (e) => e.child(div().flex_none().px(12).py(6).border_t(1).border_color(t.border).text_size(11).text_color(t.ansi1).child(this.note)))
+      .on_window_mouse_move((event, cx) => this.followFileListDrag(event, cx))
+      .on_window_mouse_up("left", (_event, cx) => this.endFileListDrag(cx));
   }
 }
