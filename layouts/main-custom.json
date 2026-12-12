@@ -144,6 +144,16 @@
                       "type": "stack",
                       "children": [
                         {
+                          "id": "file",
+                          "type": "block",
+                          "content": {
+                            "mod": "markdown-viewer",
+                            "props": {
+                              "panel": true
+                            }
+                          }
+                        },
+                        {
                           "id": "changes",
                           "type": "block",
                           "content": {
