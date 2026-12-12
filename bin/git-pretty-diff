@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# git pretty-diff: show a diff in Herdr's Changes panel (mod: pretty-diff).
+# --split opens it in its own pane beside the calling terminal instead; re-running replaces that pane.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  git pretty-diff                              uncommitted changes, including untracked files
+  git pretty-diff commit [<rev>]               one commit (default HEAD)
+  git pretty-diff branch [<branch>] [--base <ref>]
+                                               what <branch> (default: current) changed since it
+                                               left <ref> (default: origin/main); the checked-out branch
+                                               includes uncommitted work
+  git pretty-diff compare <a> <b>              <a> and <b> as they are (two snapshots)
+  git pretty-diff files <old> <new>            two files
+
+Flags: --split  open in a pane beside this terminal instead of the Changes panel
+       --print  print the view instead of showing it
+EOF
+}
+
+die() { echo "git pretty-diff: $*" >&2; exit 1; }
+# Refs are checked here so a typo fails in the terminal; the mod resolves everything else.
+check_commit() { git rev-parse --verify --quiet "$1^{commit}" >/dev/null || die "not a commit: $1"; }
+absolute_path() { (cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$1")"); }
+
+print_only=false split=false
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    --print) print_only=true ;;
+    --split) split=true ;;
+    -h|--help) usage; exit 0 ;;
+    *) args+=("$arg") ;;
+  esac
+done
+set -- "${args[@]+"${args[@]}"}"
+
+kind=${1:-working}
+[ $# -gt 0 ] && shift
+
+case "$kind" in
+  working)
+    root=$(git rev-parse --show-toplevel)
+    view='{"kind": "working"}'
+    pane_name="uncommitted"
+    ;;
+  commit)
+    root=$(git rev-parse --show-toplevel)
+    rev=${1:-HEAD}
+    check_commit "$rev"
+    view=$(jq -nc --arg rev "$(git rev-parse "$rev^{commit}")" '{kind: "commit", rev: $rev}')
+    pane_name=$(git rev-parse --short "$rev^{commit}")
+    ;;
+  branch)
+    root=$(git rev-parse --show-toplevel)
+    branch="" base_ref=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --base) base_ref=${2:?--base needs a ref}; shift 2 ;;
+        *) branch=$1; shift ;;
+      esac
+    done
+    [ -z "$branch" ] || check_commit "$branch"
+    [ -z "$base_ref" ] || check_commit "$base_ref"
+    view=$(jq -nc --arg branch "$branch" --arg base "$base_ref" \
+      '{kind: "branch"} + (if $branch == "" then {} else {branch: $branch} end) + (if $base == "" then {} else {base: $base} end)')
+    pane_name=${branch:-$(git branch --show-current)}
+    ;;
+  compare)
+    [ $# -eq 2 ] || die "compare needs two refs"
+    root=$(git rev-parse --show-toplevel)
+    check_commit "$1"; check_commit "$2"
+    view=$(jq -nc --arg a "$1" --arg b "$2" '{kind: "compare", a: $a, b: $b}')
+    pane_name="$1 → $2"
+    ;;
+  files)
+    [ $# -eq 2 ] || die "files needs two paths"
+    [ -f "$1" ] || die "no such file: $1"
+    [ -f "$2" ] || die "no such file: $2"
+    root=$(pwd -P)
+    view=$(jq -nc --arg old "$(absolute_path "$1")" --arg new "$(absolute_path "$2")" '{kind: "files", old: $old, new: $new}')
+    pane_name="$(basename "$1") → $(basename "$2")"
+    ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+props=$(jq -nc --arg root "$root" --argjson view "$view" '{root: $root, view: $view}')
+
+if $print_only; then echo "$props"; exit 0; fi
+herdr-app status >/dev/null 2>&1 || die "Herdr isn't running: this shows diffs in the Herdr app"
+
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/git-pretty-diff
+mkdir -p "$state_dir"
+
+# The Changes panel watches this file (see the mod's watchForDiffRequests); written whole, then moved in.
+show_in_changes_panel() {
+  jq -nc --argjson props "$props" --argjson at "$(($(date +%s) * 1000))" '$props + {at: $at}' >"$state_dir/request.json.tmp"
+  mv "$state_dir/request.json.tmp" "$state_dir/request.json"
+  herdr-app do layout.select '{"stack": "panel-body", "child": "changes"}' >/dev/null &&
+    herdr-app do layout.show '{"id": "panel"}' >/dev/null
+}
+
+if ! $split; then
+  show_in_changes_panel || die "couldn't show the Changes panel (is the main-custom layout active?); try --split"
+  echo "Showing in Changes panel: $pane_name"
+  exit 0
+fi
+
+# Split the pane running this terminal; outside Herdr, the focused pane.
+listing=$(herdr-app ls)
+terminal=${HC_TERMINAL_ID:-}
+pane=$(jq -r --arg t "$terminal" 'first(.spaces[].tabs[].terminals[] | select(.terminal == $t) | .pane) // empty' <<<"$listing")
+tab=$(jq -r --arg t "$terminal" 'first(.spaces[].tabs[] | select(any(.terminals[]; .terminal == $t)) | .id) // empty' <<<"$listing")
+[ -n "$tab" ] || tab=$(herdr-app status | jq -r '.tab')
+
+previous=$(cat "$state_dir/$tab" 2>/dev/null || true)
+if [ -n "$previous" ]; then
+  herdr-app do pane.close "$(jq -nc --arg pane "$previous" '{pane: $pane}')" >/dev/null 2>&1 || true
+fi
+
+request=$(jq -nc --arg pane "$pane" --argjson props "$props" \
+  '{direction: "right", mod: "pretty-diff", props: $props} + (if $pane == "" then {} else {pane: $pane} end)')
+result=$(herdr-app do pane.split "$request") || die "herdr-app: $result"
+new_pane=$(jq -r '.pane // empty' <<<"$result")
+echo "$new_pane" >"$state_dir/$tab"
+
+# The pane header shows the mod's name unless the pane is named.
+[ -z "$new_pane" ] || herdr-app do pane.rename "$(jq -nc --arg pane "$new_pane" --arg name "Diff · $pane_name" '{pane: $pane, name: $name}')" >/dev/null || true
+# Splitting focuses the diff; give the keyboard back to the terminal that asked.
+[ -z "$pane" ] || herdr-app do pane.focus "$(jq -nc --arg pane "$pane" '{pane: $pane}')" >/dev/null || true
+echo "Opened diff: $pane_name"
