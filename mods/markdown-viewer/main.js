@@ -3,15 +3,28 @@
 //   header; link.js sends Cmd-clicked Markdown paths here.
 // - a pane, props { file, tab }: split off by link.js in layouts without that panel view.
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextView, Editor, EditorState } from "gpui-base";
-import { props, shared, setShared, theme, settings, exec, readTextFile, writeTextFile, watchFolder, checking } from "herdr";
+import { props, shared, setShared, theme, settings, exec, readTextFile, writeTextFile, watchFolder, checking, openOverlay, focused, home } from "herdr";
 import { OPEN_REQUEST_KEY } from "./link.js";
 
 // The panel copy may start because of the request it should show: accept one this recent.
 const PANEL_REQUEST_FRESH_FOR_MS = 30000;
 const PANEL_FILE_STORAGE_KEY = "panelFile";
+const PANEL_HISTORY_STORAGE_KEY = "panelHistory"; // { back: [file], forward: [file] }
+const MAX_HISTORY_LENGTH = 100;
 const isInSidePanel = () => props()?.panel === true;
+
+// How open() moves through history: a new file, or a step back or forward.
+const NavigationDirections = { NEW: "new", BACK: "back", FORWARD: "forward" };
+
+function readPanelHistory() {
+  try {
+    const history = JSON.parse(localStorage.getItem(PANEL_HISTORY_STORAGE_KEY) ?? "null");
+    if (Array.isArray(history?.back) && Array.isArray(history?.forward)) return history;
+  } catch {}
+  return { back: [], forward: [] };
+}
 
 // Shared with the pane header (pane-custom), which titles this pane with the file.
 // Keyed by tab: a mod can't learn its own pane id, and link.js keeps one viewer per tab.
@@ -43,6 +56,9 @@ export default class MarkdownViewer extends View {
     this.dirty = false;
     this.changedOnDisk = false;
     this.pendingFile = null; // asked for while there were unsaved edits
+    this.pendingDirection = NavigationDirections.NEW;
+    // Files before and after this one, nearest last. The panel keeps them across restarts.
+    this.history = isInSidePanel() ? readPanelHistory() : { back: [], forward: [] };
     // Shared state persists across restarts: skip requests from before this ran.
     this.handledOpenRequestAt = isInSidePanel() ? Date.now() - PANEL_REQUEST_FRESH_FOR_MS : shared(OPEN_REQUEST_KEY)?.at ?? 0;
     this.publishedState = "";
@@ -100,19 +116,57 @@ export default class MarkdownViewer extends View {
     });
   }
 
-  open(file, cx) {
+  open(file, cx, direction = NavigationDirections.NEW) {
     if (file === this.file) return;
     if (this.dirty) {
       this.pendingFile = file;
+      this.pendingDirection = direction;
       return cx.notify();
     }
     this.stopEditing();
+    this.recordNavigationInHistory(direction);
     this.file = file;
     if (isInSidePanel()) localStorage.setItem(PANEL_FILE_STORAGE_KEY, file);
     this.text = null;
     this.pendingFile = null;
     this.load(cx);
     cx.notify();
+  }
+
+  // Called while this.file is still the file being left. Back/forward targets are the stacks' tops.
+  recordNavigationInHistory(direction) {
+    if (!this.file) return;
+    const { back, forward } = this.history;
+    if (direction === NavigationDirections.BACK) {
+      back.pop();
+      forward.push(this.file);
+    } else if (direction === NavigationDirections.FORWARD) {
+      forward.pop();
+      back.push(this.file);
+    } else {
+      back.push(this.file);
+      forward.length = 0;
+    }
+    if (back.length > MAX_HISTORY_LENGTH) back.shift();
+    if (isInSidePanel()) localStorage.setItem(PANEL_HISTORY_STORAGE_KEY, JSON.stringify(this.history));
+  }
+
+  goBack(cx) {
+    const previousFile = this.history.back.at(-1);
+    if (previousFile) this.open(previousFile, cx, NavigationDirections.BACK);
+  }
+
+  goForward(cx) {
+    const nextFile = this.history.forward.at(-1);
+    if (nextFile) this.open(nextFile, cx, NavigationDirections.FORWARD);
+  }
+
+  // markdown-finder lists Markdown files under this file's folder and answers through the same
+  // request link.js uses.
+  openMarkdownFinder() {
+    const root = this.file ? directoryOf(this.file) : (focused()?.cwd ?? home());
+    const target = isInSidePanel() ? { panel: true } : { tab: props()?.tab };
+    openOverlay({ mod: "markdown-finder", kind: "dialog", width: 640, height: 480, props: { root, requestKey: OPEN_REQUEST_KEY, target } });
   }
 
   // link.js asks the viewer in its tab to show another file.
@@ -179,7 +233,7 @@ export default class MarkdownViewer extends View {
         this.error = "The file changed on disk since it was opened. Discard to load it, or copy your edits out first.";
       }
       cx.notify();
-      if (!this.dirty && this.pendingFile) this.open(this.pendingFile, cx);
+      if (!this.dirty && this.pendingFile) this.open(this.pendingFile, cx, this.pendingDirection);
     });
   }
 
@@ -189,16 +243,37 @@ export default class MarkdownViewer extends View {
     this.error = "";
     if (pending) {
       this.pendingFile = null;
-      return this.open(pending, cx);
+      return this.open(pending, cx, this.pendingDirection);
     }
     this.load(cx);
   }
 
   key(e, cx) {
-    if (e.keystroke === "cmd-s" || e.keystroke === "ctrl-s") {
-      this.save(cx);
-      cx.stop_propagation();
-    }
+    if (e.keystroke === "cmd-s" || e.keystroke === "ctrl-s") this.save(cx);
+    else if (e.keystroke === "cmd-[" && !this.editor) this.goBack(cx);
+    else if (e.keystroke === "cmd-]" && !this.editor) this.goForward(cx);
+    else return;
+    cx.stop_propagation();
+  }
+
+  // ← and →, dimmed when there's nowhere to go.
+  getHistoryButtons(t) {
+    const button = (id, icon, tooltip, enabled, onClick) => div()
+      .id(id)
+      .flex_none()
+      .size(22)
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(5)
+      .tooltip(tooltip)
+      .when(enabled, (el) => el.cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => onClick(cx)))
+      .when(!enabled, (el) => el.text_color(t.dim).opacity(0.5))
+      .child(svg(icon).size(14));
+    return [
+      button("md-back", "mods/workspace-chrome/chevron-left.svg", "Back ⌘[", this.history.back.length > 0, (cx) => this.goBack(cx)),
+      button("md-forward", "mods/workspace-chrome/chevron-right.svg", "Forward ⌘]", this.history.forward.length > 0, (cx) => this.goForward(cx)),
+    ];
   }
 
   // Edit; while editing, Discard + Save (unsaved) or Done.
@@ -228,16 +303,26 @@ export default class MarkdownViewer extends View {
   }
 
   // In a pane the header shows the file (pane-custom), so the buttons float top right of the document.
+  // The pane header's file name isn't this mod's, so Find… stands in for clicking it.
   renderFloatingButtons(t) {
-    return h_flex().absolute().top(8).right(12).gap(6).children(this.getActionButtons(t));
+    const findButton = div().id("md-find").flex_none().px(8).h(22).flex().items_center().rounded(5).cursor_pointer().text_size(12)
+      .border(1).border_color(t.border).bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click(() => this.openMarkdownFinder())
+      .child("Find…");
+    return h_flex().absolute().top(8).right(12).gap(6).children([...this.getHistoryButtons(t), findButton, ...this.getActionButtons(t)]);
   }
 
-  // The side panel has no pane header: the file name (full path on hover) and the buttons.
+  // The side panel has no pane header: back/forward, the file name (full path on hover; click to
+  // find another file) and the buttons.
   renderPanelHeader(t) {
-    return h_flex().flex_none().h(42).px(14).gap(8).items_center().border_b(1).border_color(t.border)
-      .child(div().id("md-panel-file").flex_1().min_w(0).truncate().font_semibold()
-        .when(Boolean(this.file), (el) => el.tooltip(this.file))
-        .child(this.file ? fileNameOf(this.file) + (this.dirty ? " •" : "") : "File"))
+    return h_flex().flex_none().h(42).px(10).gap(4).items_center().border_b(1).border_color(t.border)
+      .children(this.getHistoryButtons(t))
+      .child(h_flex().flex_1().min_w(0).ml(2).mr(4)
+        .child(div().id("md-panel-file").min_w(0).px(6).py(2).rounded(5).truncate().font_semibold().cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip(this.file ?? "Find a Markdown file")
+          .on_click(() => this.openMarkdownFinder())
+          .child(this.file ? fileNameOf(this.file) + (this.dirty ? " •" : "") : "File")))
       .children(this.getActionButtons(t));
   }
 
@@ -282,6 +367,8 @@ export default class MarkdownViewer extends View {
       .id("markdown-viewer")
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
+      .on_mouse_down("back", (_e, cx) => this.goBack(cx))
+      .on_mouse_down("forward", (_e, cx) => this.goForward(cx))
       .size_full()
       .min_h(0)
       .bg(t.background)
