@@ -36,11 +36,11 @@ Put `~/.local/bin` on your `PATH` if it isn't already (`git pretty-diff` and `he
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 ```
 
-Log `gh` into the personal account (MorganDavidInf). The repo is private, and the GitHub mods read your PRs and notifications through `gh`:
+Log `gh` in: the GitHub mods read your PRs and notifications through it, and it lets you push changes back:
 
 ```sh
-gh auth login        # GitHub.com → HTTPS → log in as MorganDavidInf
-gh auth setup-git    # lets plain `git` use that login for github.com
+gh auth login        # GitHub.com → HTTPS → your account
+gh auth setup-git    # lets plain `git` push to github.com with that login
 ```
 
 Check:
@@ -66,7 +66,7 @@ git checkout -f -B main --track origin/main
 If you skipped opening Herdr and the folder doesn't exist, clone instead (then open Herdr from `/Applications` before step 4):
 
 ```sh
-gh repo clone MorganDavidInf/herdr-config ~/.config/herdr-app
+git clone https://github.com/MorganDavidInf/herdr-config.git ~/.config/herdr-app
 ```
 
 ### 3. Link the command and the skill
