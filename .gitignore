@@ -18,6 +18,7 @@
 /telemetry/
 *.error
 *.reset-*
+*.old-*
 
 # Written into every mod folder by Herdr
 jsconfig.json

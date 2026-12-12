@@ -17,6 +17,6 @@ link() {
 link "$repo/bin/git-pretty-diff" "$HOME/.local/bin/git-pretty-diff"
 link "$repo/skills/pretty-diff" "$HOME/.claude/skills/pretty-diff"
 
-for tool in jq zed herdr-app; do
+for tool in jq gh zed herdr-app hc claude; do
   command -v "$tool" >/dev/null || echo "missing on PATH: $tool" >&2
 done
