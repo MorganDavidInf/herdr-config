@@ -162,6 +162,16 @@
                         }
                       ],
                       "active": "changes"
+                    },
+                    {
+                      "id": "panel-resize",
+                      "type": "block",
+                      "content": {
+                        "mod": "panel-resize"
+                      },
+                      "size": {
+                        "px": 0
+                      }
                     }
                   ],
                   "size": {

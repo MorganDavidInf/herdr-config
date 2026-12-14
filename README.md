@@ -7,7 +7,7 @@ My [Herdr](https://herdr.dev) app config. Clone it into `~/.config/herdr-app` on
 | `layouts/main-custom.json` | the window layout: sidebar, tabs, side panel with **File** and **Changes** |
 | `keys.json`, `settings.json` | key bindings (cmd-r toggles the side panel, cmd-n opens Claude Code), zoom and sounds |
 | `themes/` | Herdr's two themes as installed; kept for completeness, not used by the layout |
-| `mods/` | my mods: `pretty-diff` (the Changes diff view), `markdown-viewer` (the File view), `zed-opener` (cmd-click opens text files in Zed), `tabs-custom`, `pane-custom`, `spaces-custom`, `github-dashboard`, `github-notifications` and a few menu clones |
+| `mods/` | my mods: `pretty-diff` (the Changes diff view), `markdown-viewer` (the File view), `zed-opener` (cmd-click opens text files in Zed), `panel-resize` (cmd-alt-= / cmd-alt-- resize the side panel), `tabs-custom`, `pane-custom`, `spaces-custom`, `github-dashboard`, `github-notifications` and a few menu clones |
 | `bin/git-pretty-diff` | `git pretty-diff`: shows a commit, branch, refs or two files in the Changes panel |
 | `skills/pretty-diff/` | Claude Code skill that tells agents to use `git pretty-diff` |
 | `install.sh` | links `bin/` and `skills/` into place |
