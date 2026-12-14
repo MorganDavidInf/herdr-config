@@ -213,6 +213,7 @@
     16
   ],
   "link_handlers": [
-    "markdown-viewer"
+    "markdown-viewer",
+    "zed-opener"
   ]
 }
