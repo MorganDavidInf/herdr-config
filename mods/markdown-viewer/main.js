@@ -1,10 +1,10 @@
-// Markdown viewer: renders a file, follows it on disk, and edits it (Edit, ⌘S saves). Two homes:
+// Markdown viewer: renders a file, follows it on disk, finds in it (⌘F highlights matches) and edits it (Edit, ⌘S saves). Two homes:
 // - the side panel's File view (main-custom layout), props { panel: true }: one per window, with its own
 //   header; link.js sends Cmd-clicked Markdown paths here.
 // - a pane, props { file, tab }: split off by link.js in layouts without that panel view.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, TextView, Editor, EditorState } from "gpui-base";
+import { v_flex, h_flex, TextView, Editor, EditorState, InputState, Input } from "gpui-base";
 import { props, shared, setShared, theme, settings, exec, readTextFile, writeTextFile, watchFolder, checking, openOverlay, focused, home } from "herdr";
 import { OPEN_REQUEST_KEY } from "./link.js";
 
@@ -13,6 +13,7 @@ const PANEL_REQUEST_FRESH_FOR_MS = 30000;
 const PANEL_FILE_STORAGE_KEY = "panelFile";
 const PANEL_HISTORY_STORAGE_KEY = "panelHistory"; // { back: [file], forward: [file] }
 const MAX_HISTORY_LENGTH = 100;
+const MAX_HIGHLIGHTED_FIND_MATCHES = 1000;
 const isInSidePanel = () => props()?.panel === true;
 
 // How open() moves through history: a new file, or a step back or forward.
@@ -25,6 +26,28 @@ function readPanelHistory() {
   } catch {}
   return { back: [], forward: [] };
 }
+
+// Case-insensitive [start, end) offsets of query in text, as TextView.highlight_range takes them.
+function findMatchRangesInText(text, query) {
+  if (!text || !query) return [];
+  const lowerText = text.toLowerCase();
+  const lowerQuery = query.toLowerCase();
+  const ranges = [];
+  let at = lowerText.indexOf(lowerQuery);
+  while (at >= 0 && ranges.length < MAX_HIGHLIGHTED_FIND_MATCHES) {
+    ranges.push({ start: at, end: at + lowerQuery.length });
+    at = lowerText.indexOf(lowerQuery, at + lowerQuery.length);
+  }
+  return ranges;
+}
+
+function describeFindMatchCount(query, matchCount, currentMatchIndex) {
+  if (matchCount > 0) return `${currentMatchIndex + 1} of ${matchCount}${matchCount === MAX_HIGHLIGHTED_FIND_MATCHES ? "+" : ""}`;
+  return query ? "No matches" : "";
+}
+
+// Theme colors are #rrggbb: add alpha so highlights sit behind the text.
+const withAlpha = (color, alphaHex) => (/^#[0-9a-f]{6}$/i.test(color) ? `${color}${alphaHex}` : color);
 
 // Shared with the pane header (pane-custom), which titles this pane with the file.
 // Keyed by tab: a mod can't learn its own pane id, and link.js keeps one viewer per tab.
@@ -62,6 +85,10 @@ export default class MarkdownViewer extends View {
     // Shared state persists across restarts: skip requests from before this ran.
     this.handledOpenRequestAt = isInSidePanel() ? Date.now() - PANEL_REQUEST_FRESH_FOR_MS : shared(OPEN_REQUEST_KEY)?.at ?? 0;
     this.publishedState = "";
+    // Find bar (⌘F) over the rendered document: highlights matches, doesn't scroll to them.
+    this.findInput = null; // InputState, made on first ⌘F
+    this.isFindBarOpen = false;
+    this.currentFindMatchIndex = 0;
     this.handle = cx.focus_handle();
     this.load(cx);
   }
@@ -69,6 +96,7 @@ export default class MarkdownViewer extends View {
   async close() {
     this.watch?.cancel();
     this.editor?.release();
+    this.findInput?.release();
   }
 
   load(cx) {
@@ -129,6 +157,7 @@ export default class MarkdownViewer extends View {
     if (isInSidePanel()) localStorage.setItem(PANEL_FILE_STORAGE_KEY, file);
     this.text = null;
     this.pendingFile = null;
+    this.currentFindMatchIndex = 0;
     this.load(cx);
     cx.notify();
   }
@@ -248,8 +277,45 @@ export default class MarkdownViewer extends View {
     this.load(cx);
   }
 
+  openFindBar(cx) {
+    if (!this.findInput) {
+      this.findInput = InputState.new({ placeholder: "Find in document…" });
+      this.findInput.on("change", (_e, cx) => {
+        this.currentFindMatchIndex = 0;
+        cx.notify();
+      });
+      this.findInput.on("submit", (e, cx) => this.stepToFindMatch(e.shift ? -1 : 1, cx));
+    }
+    this.isFindBarOpen = true;
+    // Reopening selects the last query so typing replaces it.
+    this.findInput.set_selected_range({ start: 0, end: this.findInput.value().length });
+    this.findInput.focus();
+    cx.notify();
+  }
+
+  closeFindBar(cx) {
+    this.isFindBarOpen = false;
+    this.findInput?.blur();
+    this.handle.focus();
+    cx.notify();
+  }
+
+  getFindMatchRanges() {
+    if (!this.isFindBarOpen || this.editor) return [];
+    return findMatchRangesInText(this.text, this.findInput?.value() ?? "");
+  }
+
+  stepToFindMatch(step, cx) {
+    const matchCount = this.getFindMatchRanges().length;
+    if (matchCount === 0) return;
+    this.currentFindMatchIndex = (this.currentFindMatchIndex + step + matchCount) % matchCount;
+    cx.notify();
+  }
+
   key(e, cx) {
-    if (e.keystroke === "cmd-s" || e.keystroke === "ctrl-s") this.save(cx);
+    if (e.keystroke === "cmd-f" && !this.editor) this.openFindBar(cx);
+    else if (e.key === "escape" && this.isFindBarOpen) this.closeFindBar(cx);
+    else if (e.keystroke === "cmd-s" || e.keystroke === "ctrl-s") this.save(cx);
     else if (e.keystroke === "cmd-[" && !this.editor) this.goBack(cx);
     else if (e.keystroke === "cmd-]" && !this.editor) this.goForward(cx);
     else return;
@@ -335,7 +401,30 @@ export default class MarkdownViewer extends View {
     return v_flex().flex_none().children(notices.map((n, i) => div().id(`md-notice-${i}`).px(12).py(6).text_size(12).text_color(t.blocked).border_b(1).border_color(t.border).child(n)));
   }
 
-  renderBody(t) {
+  // Query, "n of m" (the current match is the brighter one), Esc or × closes.
+  renderFindBar(t, matchRanges) {
+    const count = describeFindMatchCount(this.findInput?.value() ?? "", matchRanges.length, this.currentFindMatchIndex);
+    return h_flex().flex_none().h(34).px(10).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_1().min_w(0).h(24).px(8).items_center().rounded(5).border_1().border_color(t.accent).bg(t.background)
+        .child(Input.new(this.findInput).flex_1().h_full().text_size(12.5).text_color(t.foreground)))
+      .child(div().flex_none().text_size(11.5).text_color(t.dim).child(count))
+      .child(div().id("md-find-close").flex_none().px(6).rounded(5).cursor_pointer().text_color(t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("Close Esc")
+        .on_click((_e, cx) => this.closeFindBar(cx))
+        .child("×"));
+  }
+
+  highlightFindMatches(textView, t, matchRanges) {
+    const otherMatchColor = withAlpha(t.ansi3, "40");
+    const currentMatchColor = withAlpha(t.ansi3, "b0");
+    matchRanges.forEach(({ start, end }, index) => {
+      textView = textView.highlight_range(start, end, index === this.currentFindMatchIndex ? currentMatchColor : otherMatchColor);
+    });
+    return textView;
+  }
+
+  renderBody(t, matchRanges) {
     if (this.editor) {
       const font = settings();
       return Editor.new(this.editor).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0);
@@ -348,14 +437,18 @@ export default class MarkdownViewer extends View {
       .px(16)
       .py(12)
       .child(
-        TextView.markdown(`md-${this.file}`, this.text)
-          .selectable(true)
-          .scrollable(true)
-          .on_link_click((url, cx) => {
-            const local = resolveLocalMarkdownLink(url, this.file);
-            if (local) this.open(local, cx);
-            else exec("open", [url]).catch(() => {});
-          }),
+        this.highlightFindMatches(
+          TextView.markdown(`md-${this.file}`, this.text)
+            .selectable(true)
+            .scrollable(true)
+            .on_link_click((url, cx) => {
+              const local = resolveLocalMarkdownLink(url, this.file);
+              if (local) this.open(local, cx);
+              else exec("open", [url]).catch(() => {});
+            }),
+          t,
+          matchRanges,
+        ),
       );
   }
 
@@ -363,6 +456,7 @@ export default class MarkdownViewer extends View {
     this.openFileRequestedByLinkClick(cx);
     this.publishStateForPaneHeader(cx);
     const t = theme();
+    const matchRanges = this.getFindMatchRanges();
     return v_flex()
       .id("markdown-viewer")
       .track_focus(this.handle)
@@ -376,7 +470,8 @@ export default class MarkdownViewer extends View {
       .text_size(13)
       .when(isInSidePanel(), (el) => el.rounded(10).border_1().border_color(t.border).overflow_hidden().child(this.renderPanelHeader(t)))
       .child(this.renderNotice(t))
-      .child(div().relative().flex_1().min_h(0).flex().flex_col().child(this.renderBody(t))
+      .when(this.isFindBarOpen && !this.editor, (el) => el.child(this.renderFindBar(t, matchRanges)))
+      .child(div().relative().flex_1().min_h(0).flex().flex_col().child(this.renderBody(t, matchRanges))
         .when(!isInSidePanel(), (el) => el.child(this.renderFloatingButtons(t))));
   }
 }
