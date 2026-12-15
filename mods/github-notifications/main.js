@@ -1,9 +1,9 @@
 // Sidebar list of recent GitHub notifications, read and unread (`gh api notifications?all=true`).
 // Unread ones carry a dot; a click opens it on github.com and marks it read there (the dot goes,
-// the row stays). Refreshes every minute while the window is visible.
+// the row stays). Right-click: Mark read, Mark all read. Refreshes every minute while the window is visible.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, Popover } from "gpui-base";
 import { exec, theme, window, checking, layout, run } from "herdr";
 
 const REFRESH_EVERY_MS = 60_000;
@@ -66,7 +66,8 @@ function reasonColor(reason, t) {
 export default class GitHubNotifications extends View {
   init(_props, cx) {
     this.notifications = null; // null until the first read
-    this.clickedIds = new Set();
+    this.markedReadIds = new Set(); // read from here this session
+    this.rowMenuOpenForId = null;
     this.error = "";
     this.loading = false;
     if (checking()) return;
@@ -90,7 +91,7 @@ export default class GitHubNotifications extends View {
         const failed = [unread, recent].find((r) => r.code !== 0);
         if (failed) this.error = (failed.stderr || failed.stdout).trim().split("\n")[0] || "gh failed";
         else {
-          this.notifications = this.mergeKeepingClickedRows([unread.stdout, recent.stdout].flatMap(parseNotificationLines));
+          this.notifications = this.mergeKeepingReadRows([unread.stdout, recent.stdout].flatMap(parseNotificationLines));
           this.error = "";
         }
       } catch (error) {
@@ -101,21 +102,77 @@ export default class GitHubNotifications extends View {
     });
   }
 
-  // One row per thread, newest first. A row clicked this session stays even once it's read
-  // and too old for the newest page: clicking never makes a row vanish.
-  mergeKeepingClickedRows(fetched) {
+  // One row per thread, newest first. A row read from here this session stays even once it's
+  // too old for the newest page: reading never makes a row vanish.
+  mergeKeepingReadRows(fetched) {
     const byId = new Map(fetched.map((n) => [n.id, n]));
-    for (const n of this.notifications ?? []) if (this.clickedIds.has(n.id) && !byId.has(n.id)) byId.set(n.id, { ...n, unread: false });
+    for (const n of this.notifications ?? []) if (this.markedReadIds.has(n.id) && !byId.has(n.id)) byId.set(n.id, { ...n, unread: false });
     return [...byId.values()].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
   }
 
   openAndMarkRead(n, cx) {
     exec("open", [webUrlForNotification(n)]).catch(() => {});
-    this.clickedIds.add(n.id);
+    this.markRead(n, cx);
+  }
+
+  markRead(n, cx) {
+    this.markedReadIds.add(n.id);
     if (!n.unread) return;
     n.unread = false; // at once; the next refresh confirms it from GitHub
     cx.notify();
     exec("gh", ["api", "-X", "PATCH", `notifications/threads/${n.id}`]).catch(() => {});
+  }
+
+  // Every notification on GitHub up to now, not just the ones listed.
+  markAllRead(cx) {
+    for (const n of this.notifications ?? []) {
+      this.markedReadIds.add(n.id);
+      n.unread = false;
+    }
+    cx.notify();
+    exec("gh", ["api", "-X", "PUT", "notifications", "-f", `last_read_at=${new Date().toISOString()}`, "-F", "read=true"]).catch(() => {});
+  }
+
+  setRowMenuOpen(n, open, cx) {
+    this.rowMenuOpenForId = open ? n.id : null;
+    cx.notify();
+  }
+
+  // Right-click menu on a row. An item that has nothing to do is dimmed and ignores clicks.
+  rowMenu(n, t, anyUnread) {
+    const item = (id, label, enabled, onClick) => h_flex()
+      .id(id)
+      .h(28)
+      .px(8)
+      .rounded(6)
+      .items_center()
+      .when(enabled, (el) => el.cursor_pointer().text_color(t.foreground).hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
+        this.setRowMenuOpen(n, false, cx);
+        onClick(cx);
+      }))
+      .when(!enabled, (el) => el.text_color(t.dim))
+      .child(label);
+    return v_flex()
+      .w(170)
+      .p(4)
+      .rounded(8)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.popover)
+      .text_size(12.5)
+      .child(item(`gh-menu-read-${n.id}`, "Mark read", n.unread, (cx) => this.markRead(n, cx)))
+      .child(item(`gh-menu-read-all-${n.id}`, "Mark all read", anyUnread, (cx) => this.markAllRead(cx)));
+  }
+
+  rowWithMenu(n, t, now, anyUnread) {
+    // A Popover has no box of its own: the wrapper sizes it.
+    return v_flex().flex_none().child(Popover.new(`gh-menu-${n.id}`)
+      .mouse_button("right")
+      .anchor("top_left")
+      .open(this.rowMenuOpenForId === n.id)
+      .on_open_change((open, cx) => this.setRowMenuOpen(n, open, cx))
+      .trigger(this.row(n, t, now))
+      .content(this.rowMenu(n, t, anyUnread)));
   }
 
   // Unread: a dot in the gutter, the title bright and medium. Read: no dot, the title muted.
@@ -134,6 +191,7 @@ export default class GitHubNotifications extends View {
       .rounded(7)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
+      .when(this.rowMenuOpenForId === n.id, (el) => el.bg(t.hover))
       .tooltip(`${n.repo} · ${TYPE_LABELS[n.type] ?? n.type}\n${n.title}`)
       .on_click((_e, cx) => this.openAndMarkRead(n, cx))
       .child(h_flex().w(10).h(17).flex_none().justify_center().items_center()
@@ -216,6 +274,6 @@ export default class GitHubNotifications extends View {
       )
       .when(Boolean(this.error), (el) => el.child(div().px(16).pb(6).text_size(11.5).text_color(t.blocked).child(this.error)))
       .when(this.notifications !== null && list.length === 0 && !this.error, (el) => el.child(div().px(16).text_size(12).text_color(t.dim).child("No notifications.")))
-      .child(v_flex().id("gh-list").flex_1().min_h(0).px(8).overflow_y_scrollbar().children(list.map((n) => this.row(n, t, now))));
+      .child(v_flex().id("gh-list").flex_1().min_h(0).px(8).overflow_y_scrollbar().children(list.map((n) => this.rowWithMenu(n, t, now, unreadCount > 0))));
   }
 }
